@@ -1,10 +1,9 @@
-# InstaBox 机器定时重启：应对免费版「连续运行 8 小时强制暂停」
+# InstaBox 机器恢复：只在被暂停后拉起，不主动暂停归零 8 小时计时
 #
-# 2026-10-28 改：实测手动 suspend→resume 只要几秒、没有冷却，并且会把
-# 8 小时计时从 resume 那一刻重新算（pm2 进程保留）。所以每天 07:40 和 19:40
-# (北京时间) 主动暂停再恢复一次，让机器带满 8 小时撑过 08:30 / 20:30 推送。
-# 选 :40 是为了避开 GitHub 整点排队延迟。
-# 只有跑满 8 小时被强停才会冷却（默认 10 分钟），本流程会等冷却结束再恢复。
+# 2026-12-06 改：去掉运行中主动 suspend 再 resume 重置 8 小时计时的保活做法，
+# 该做法与 InstaBox 免费版不允许自动保活的警告冲突。
+# 现在若 state=running 就直接成功退出；只有非 running 时才发 resume（含冷却重试）。
+# 代价：机器仍会在跑满 8 小时后被强制暂停，再等下一次排程恢复，可能有空档。
 #
 # 需要仓库 Secrets：INSTABOX_API_KEY、INSTABOX_MACHINE_ID
 # 注意：GitHub 定时任务在仓库 60 天无提交后会自动停用，收到邮件提醒去点重新启用
@@ -21,7 +20,7 @@ jobs:
   restart:
     runs-on: ubuntu-latest
     steps:
-      - name: Suspend then resume (reset 8h timer)
+      - name: Resume only (no 8h reset)
         env:
           IB_KEY: ${{ secrets.INSTABOX_API_KEY }}
           IB_MACHINE: ${{ secrets.INSTABOX_MACHINE_ID }}
@@ -40,15 +39,11 @@ jobs:
           info | jq -c '{state,runStartedAt,cooldownUntil}' || true
 
           if [ "$S" = "running" ]; then
-            echo "发送 suspend..."
-            curl -sS -X POST "$API/suspend" -H "X-API-Key: $IB_KEY" -H "Idempotency-Key: $(idem)" | head -c 1000; echo
-            for i in $(seq 1 24); do
-              sleep 5; S=$(state); echo "  $S"
-              case "$S" in suspended|paused|stopped*) break;; esac
-            done
+            echo "正在运行中，跳过，不做暂停归零"
+            exit 0
           fi
 
-          # 发 resume；遇到冷却 (409 machine_cooldown) 就按 Retry-After 等待后重试
+          # 只有非运行时才发 resume；遇到冷却 (409 machine_cooldown) 就按 Retry-After 等待后重试
           for attempt in 1 2 3 4 5 6; do
             OUT=$(curl -sS -w "\n%{http_code}" -X POST "$API/resume" -H "X-API-Key: $IB_KEY" -H "Idempotency-Key: $(idem)")
             CODE=$(echo "$OUT" | tail -n1); BODY=$(echo "$OUT" | sed '$d')
@@ -65,4 +60,4 @@ jobs:
           done
           info | jq -c '{state,runStartedAt,cooldownUntil,runtime}'
           if [ "$S" != "running" ]; then echo "::error::机器未恢复运行"; exit 1; fi
-          echo "✅ 已重启，8 小时计时已重置"
+          echo "✅ 已恢复到运行（未重置 8 小时计时）"
